@@ -3,44 +3,22 @@ from rest_framework import serializers
 from .models import UploadedFile, WebhookLog
 
 
-class FileUploadSerializer(serializers.Serializer):
+class ZipFileUploadSerializer(serializers.Serializer):
     """
-    Serializer for file upload ETL.
-    - file: uploaded file (CSV / Excel)
+    Serializer for ZIP file upload ETL.
+    - file: uploaded ZIP file containing CSV/Excel files
     """
     file = serializers.FileField()
 
 
-class MultiFileUploadSerializer(serializers.Serializer):
-    """
-    Serializer for multi-file upload ETL.
-    - files: list of uploaded files (CSV / JSON / XML / Excel)
-    Each file is processed independently with unique file_id and table_name.
-    """
-    files = serializers.ListField(
-        child=serializers.FileField(),
-        allow_empty=False,
-        help_text="List of files to upload (CSV, JSON, XML, Excel)"
-    )
-
-
 class SwaggerFileUploadSerializer(serializers.Serializer):
     """
-    Swagger-only serializer for file upload documentation.
-    This avoids schema generation issues with ListField(FileField()).
+    Swagger-only serializer for ZIP file upload documentation.
     Used only for OpenAPI documentation, not for actual request processing.
     """
     file = serializers.FileField(
-        help_text="Single file to upload (CSV, Excel)",
-        required=False
-    )
-    files = serializers.CharField(
-        help_text="Multiple files to upload (use files[] parameter in form-data)",
-        required=False
-    )
-    table_name = serializers.CharField(
-        help_text="Optional table name for single file upload",
-        required=False
+        help_text="ZIP file to upload (containing CSV/Excel files)",
+        required=True
     )
     
 

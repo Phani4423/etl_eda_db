@@ -1,22 +1,46 @@
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.authtoken.models import Token
 from rest_framework import generics, status
-from .models import UploadedFile, FileDetails
+from rest_framework.parsers import MultiPartParser, FormParser
+from rest_framework.renderers import JSONRenderer, BrowsableAPIRenderer
+from rest_framework.response import Response
+from rest_framework.views import APIView
 from drf_yasg.utils import swagger_auto_schema
+from drf_yasg import openapi
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_exempt
+from django.urls import reverse
+from django.contrib.auth import get_user_model
+from celery.result import AsyncResult
 
-from .services import validate_file_mime
+from .models import UploadedFile, FileDetails, WebhookLog, Policy
+from .abac import validate_permissions
+from .serializers import (
+    ZipFileUploadSerializer,
+    UploadedFileSerializer,
+    WebhookSerializer,
+    WebhookLogSerializer,
+)
+from .serializers_auth import LoginSerializer, UserCreateSerializer
+
+import pandas as pd
+import numpy as np
+import io
+from datetime import datetime
+import requests
+from sqlalchemy import create_engine
+from sqlalchemy.exc import SQLAlchemyError
+import uuid
+
 
 # List all uploaded files for users with read permission
 class UploadedFileListAPIView(generics.ListAPIView):
 
     permission_classes = [IsAuthenticated]
-    from .serializers import UploadedFileSerializer
-
     serializer_class = UploadedFileSerializer
 
     def get_queryset(self):
         user = self.request.user
-        from .abac import validate_permissions
 
         if not validate_permissions(user, "read"):
             return UploadedFile.objects.none()
@@ -32,7 +56,6 @@ class UploadedFileListAPIView(generics.ListAPIView):
 
     def get(self, request, *args, **kwargs):
         user = request.user
-        from .abac import validate_permissions
 
         if not validate_permissions(user, "read"):
             return Response(
@@ -51,9 +74,6 @@ class UploadedFileListAPIView(generics.ListAPIView):
             "user__organizations__name",
         )
         return Response(list(files))
-
-
-from rest_framework.permissions import IsAuthenticated
 
 
 # Utility to get allowed features for a role
@@ -162,10 +182,7 @@ from rest_framework.renderers import JSONRenderer, BrowsableAPIRenderer
 from rest_framework.response import Response
 
 from .serializers import (
-    FileUploadSerializer,
-    MultiFileUploadSerializer,
-    SwaggerFileUploadSerializer,
-    PermissionAssignmentSerializer,
+    ZipFileUploadSerializer,
     WebhookSerializer,
     WebhookLogSerializer,
 )
@@ -178,7 +195,6 @@ from datetime import datetime
 import requests
 from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
-import uuid
 
 
 class TaskStatusAPIView(APIView):
@@ -243,33 +259,35 @@ def load_file_to_dataframe(django_file):
     df.to_sql(table_name, engine, if_exists="append", index=False)
 
 
-#   VIEW 1: FILE → ETL → MySQL (SUPPORTS SINGLE AND MULTI-FILE UPLOAD)
+#   VIEW 1: FILE → ETL → MySQL (ZIP-ONLY UPLOAD)
+@method_decorator(csrf_exempt, name='dispatch')
 class FileUploadAPIView(generics.GenericAPIView):
 
-    serializer_class = FileUploadSerializer
+    permission_classes = [IsAuthenticated]
+    serializer_class = ZipFileUploadSerializer
     parser_classes = (MultiPartParser, FormParser)
     renderer_classes = (JSONRenderer, BrowsableAPIRenderer)
 
-    def get_serializer_class(self):
-        # Determine serializer based on request data
-        if self.request.data.get('files'):
-            return MultiFileUploadSerializer
-        return FileUploadSerializer
-
     @swagger_auto_schema(
         operation_description=(
-            "Upload one or multiple files for ETL processing. "
+            "Upload a ZIP file for ETL processing. "
             "Use multipart/form-data. "
-            "Upload one file for single-file processing or multiple files for batch processing."
+            "The ZIP file should contain CSV/Excel files to be processed."
         ),
         manual_parameters=[
             openapi.Parameter(
-                name="files",
+                name="file",
                 in_=openapi.IN_FORM,
                 type=openapi.TYPE_FILE,
-                description="Upload one or more CSV/Excel files. "
-                            "Add multiple entries with the same key to upload multiple files.",
+                description="Upload a ZIP file containing CSV/Excel files.",
                 required=True,
+            ),
+            openapi.Parameter(
+                name="table_name",
+                in_=openapi.IN_FORM,
+                type=openapi.TYPE_STRING,
+                description="Target table name (optional, default: uploaded_data)",
+                required=False,
             )
         ],
         consumes=["multipart/form-data"],
@@ -283,118 +301,41 @@ class FileUploadAPIView(generics.GenericAPIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        # Determine if this is a multi-file or single-file upload
-        is_multi_file = 'files' in request.data
+        # Validate ZIP file upload
+        serializer = ZipFileUploadSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-        if is_multi_file:
-            # Multi-file upload
-            serializer = MultiFileUploadSerializer(data=request.data)
-            if not serializer.is_valid():
-                return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        django_file = serializer.validated_data["file"]
+        table_name = serializer.validated_data.get("table_name") or "uploaded_data"
 
-            files = serializer.validated_data["files"]
+        # Validate file extension - only ZIP files allowed
+        file_extension = django_file.name.split('.')[-1].lower() if '.' in django_file.name else 'unknown'
+        if file_extension != 'zip':
+            return Response(
+                {"error": "Only ZIP files are accepted"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
-            # Validate file extensions for all files
-            for django_file in files:
-                file_extension = django_file.name.split('.')[-1].lower() if '.' in django_file.name else 'unknown'
-                allowed_extensions = ['csv', 'xlsx', 'xls']
-                if file_extension not in allowed_extensions:
-                    return Response(
-                        {"error": f"File '{django_file.name}': only CSV and Excel files are accepted"},
-                        status=status.HTTP_400_BAD_REQUEST
-                    )
+        try:
+            # Process ZIP file upload via service
+            from .services import FileService
+            result = FileService.process_zip_upload(user=user, zip_file=django_file)
 
-            try:
-                # Process multi-file upload via service
-                from .services import FileService
-                result = FileService.process_multi_file_upload(user=user, files=files)
+            # Return appropriate status based on overall result
+            if result["overall_status"] == "all_success":
+                status_code = status.HTTP_202_ACCEPTED
+            elif result["overall_status"] == "partial_success":
+                status_code = status.HTTP_207_MULTI_STATUS  # Partial success
+            else:
+                status_code = status.HTTP_400_BAD_REQUEST
 
-                # Return appropriate status based on overall result
-                if result["overall_status"] == "all_success":
-                    status_code = status.HTTP_202_ACCEPTED
-                elif result["overall_status"] == "partial_success":
-                    status_code = status.HTTP_207_MULTI_STATUS  # Partial success
-                else:
-                    status_code = status.HTTP_400_BAD_REQUEST
+            return Response(result, status=status_code)
 
-                return Response(result, status=status_code)
-
-            except Exception as e:
-                return Response(
-                    {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
-                )
-
-        else:
-            # Single-file upload (existing logic)
-            serializer = FileUploadSerializer(data=request.data)
-            if not serializer.is_valid():
-                return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
-            django_file = serializer.validated_data["file"]
-            table_name = serializer.validated_data.get("table_name") or "uploaded_data"
-
-            # Validate file type
-            file_extension = django_file.name.split('.')[-1].lower() if '.' in django_file.name else 'unknown'
-            allowed_extensions = ['csv', 'xlsx', 'xls']
-            if file_extension not in allowed_extensions:
-                return Response(
-                    {"error": "only accept excel and csv files"},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-
-            try:
-                # Generate unique file_id
-                file_id = str(uuid.uuid4())
-
-                # Determine file type from extension
-                file_type = django_file.name.split('.')[-1].lower() if '.' in django_file.name else 'unknown'
-
-                # Save file to temporary location
-                import os
-                import tempfile
-                temp_dir = tempfile.gettempdir()
-                temp_file_path = os.path.join(temp_dir, f"{file_id}_{django_file.name}")
-                with open(temp_file_path, 'wb') as temp_file:
-                    for chunk in django_file.chunks():
-                        temp_file.write(chunk)
-
-                # Step 1: Store file details via service method
-                from .services import FileService
-
-                try:
-                    store_result = FileService.store_file_details(
-                        user=user,
-                        file_id=file_id,
-                        filename=django_file.name,
-                        table_name=table_name,
-                        file_size=django_file.size,
-                        file_type=file_type,
-                        temp_path=temp_file_path
-                    )
-                except Exception as e:
-                    raise Exception(f"Failed to store file details: {str(e)}")
-
-                # Step 2: Trigger processing via service method
-                try:
-                    processing_result = FileService.trigger_processing(user=user, file_id=file_id)
-                    task_id = processing_result.get('task_id')
-                except Exception as e:
-                    raise Exception(f"Failed to trigger processing: {str(e)}")
-
-                return Response(
-                    {
-                        "message": "File uploaded successfully. Metadata stored and processing started.",
-                        "file_id": file_id,
-                        "task_id": task_id,
-                        "status": "PROCESSING_STARTED"
-                    },
-                    status=status.HTTP_202_ACCEPTED,
-                )
-
-            except Exception as e:
-                return Response(
-                    {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
-                )
+        except Exception as e:
+            return Response(
+                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
 
 
 class DatabaseRecordsAPIView(APIView):

@@ -1,9 +1,10 @@
-# Multi-File Upload Implementation Plan
+# TODO: Modify Django + DRF File Upload API to ZIP-only
 
 ## Tasks
-- [x] Update serializers.py: Create MultiFileUploadSerializer to accept a list of files
-- [x] Update services.py: Extend FileService to handle batch operations for multiple files
-- [x] Update views.py: Modify FileUploadAPIView to handle multiple files with partial success
-- [x] Test multi-file upload endpoint
-- [x] Verify partial success handling
-- [x] Ensure existing single-file API remains functional
+- [x] Fix test_zip_upload_mixed_files test - empty files should be skipped with appropriate error message
+- [x] Simplify FileUploadAPIView in app/views.py to only handle ZIP uploads
+- [x] Remove multi-file upload logic from views.py
+- [x] Update Swagger documentation in views.py for ZIP-only uploads
+- [x] Clean up unused imports in views.py
+- [x] Fix authentication issue - add IsAuthenticated permission to FileUploadAPIView
+- [x] Test the modified API with existing ZIP upload tests

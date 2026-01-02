@@ -239,6 +239,158 @@ class FileService:
             "files": results
         }
 
+    @staticmethod
+    def process_zip_upload(user, zip_file):
+        """
+        Process ZIP file upload by extracting and processing CSV/Excel files inside.
+        Each valid file is processed independently with unique file_id and table_name.
+        Invalid files (non-CSV/Excel) are skipped with error messages but don't stop processing.
+
+        Args:
+            user: User instance
+            zip_file: Django ZIP file object
+
+        Returns:
+            dict: Summary with file results and overall status
+        """
+        if not validate_permissions(user, "upload"):
+            raise PermissionError("Access denied by ABAC policy.")
+
+        import zipfile
+        import io
+        import tempfile
+        import os
+
+        results = []
+        successful_uploads = 0
+        failed_uploads = 0
+
+        # Save ZIP file to temporary location
+        temp_dir = tempfile.gettempdir()
+        zip_file_id = str(uuid.uuid4())
+        zip_temp_path = os.path.join(temp_dir, f"{zip_file_id}_{zip_file.name}")
+
+        with open(zip_temp_path, "wb") as temp_file:
+            for chunk in zip_file.chunks():
+                temp_file.write(chunk)
+
+        try:
+            # Extract ZIP file
+            with zipfile.ZipFile(zip_temp_path, 'r') as zip_ref:
+                # Get list of files in ZIP
+                file_list = zip_ref.namelist()
+
+                # Check if ZIP is empty
+                if not file_list:
+                    raise ValueError("No files provided")
+
+                for file_name in file_list:
+                    file_result = {
+                        "filename": file_name,
+                        "status": "accepted",
+                        "file_id": None,
+                        "task_id": None,
+                        "error": None
+                    }
+
+                    try:
+                        # Skip directories
+                        if file_name.endswith('/'):
+                            continue
+
+                        # Extract file to memory
+                        with zip_ref.open(file_name) as extracted_file:
+                            file_content = extracted_file.read()
+
+                        # Skip empty files
+                        if len(file_content) == 0:
+                            file_result["status"] = "skipped"
+                            file_result["error"] = "Empty file inside ZIP"
+                            failed_uploads += 1
+                            results.append(file_result)
+                            continue
+
+                        # Create a file-like object for validation
+                        file_like = io.BytesIO(file_content)
+                        file_like.name = file_name
+
+                        # Validate file extension (only CSV and Excel allowed inside ZIP)
+                        file_extension = file_name.split('.')[-1].lower() if '.' in file_name else 'unknown'
+                        if file_extension not in ['csv', 'xlsx', 'xls']:
+                            file_result["status"] = "skipped"
+                            file_result["error"] = f"Unsupported file type inside ZIP: {file_extension}. Only CSV and Excel files are processed."
+                            failed_uploads += 1
+                            results.append(file_result)
+                            continue
+
+                        # Generate unique file_id and safe table_name for this extracted file
+                        file_id = str(uuid.uuid4())
+                        safe_table_name = f"staging_{uuid.uuid4().hex}"
+
+                        # Determine file type
+                        if file_extension == 'csv':
+                            file_type = 'text/csv'
+                        else:  # xlsx or xls
+                            file_type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+
+                        # Save extracted file to temporary location
+                        # Sanitize filename to remove directory separators
+                        safe_filename = file_name.replace('/', '_').replace('\\', '_')
+                        extracted_temp_path = os.path.join(temp_dir, f"{file_id}_{safe_filename}")
+                        with open(extracted_temp_path, "wb") as temp_file:
+                            temp_file.write(file_content)
+
+                        # Store file details via service layer
+                        FileService.store_file_details(
+                            user=user,
+                            file_id=file_id,
+                            filename=file_name,
+                            table_name=safe_table_name,
+                            file_size=len(file_content),
+                            file_type=file_type,
+                            temp_path=extracted_temp_path
+                        )
+
+                        # Trigger background processing
+                        processing_result = FileService.trigger_processing(
+                            user=user,
+                            file_id=file_id
+                        )
+
+                        file_result["file_id"] = file_id
+                        file_result["task_id"] = processing_result.get("task_id")
+                        successful_uploads += 1
+
+                    except Exception as e:
+                        file_result["status"] = "failed"
+                        file_result["error"] = str(e)
+                        failed_uploads += 1
+
+                    results.append(file_result)
+
+        except zipfile.BadZipFile:
+            raise ValueError("Invalid ZIP file")
+        finally:
+            # Clean up ZIP temp file
+            if os.path.exists(zip_temp_path):
+                os.remove(zip_temp_path)
+
+        # Determine overall status
+        if successful_uploads > 0 and failed_uploads == 0:
+            overall_status = "all_success"
+        elif successful_uploads > 0 and failed_uploads > 0:
+            overall_status = "partial_success"
+        else:
+            overall_status = "all_failed"
+
+        return {
+            "overall_status": overall_status,
+            "total_files": len(results),
+            "successful_uploads": successful_uploads,
+            "failed_uploads": failed_uploads,
+            "files": results
+        }
+
 
 class ETLService:
     """Service class for ETL-related operations"""
@@ -364,6 +516,8 @@ ALLOWED_MIME_TYPES = [
     "text/csv",
     "application/vnd.ms-excel",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/zip",
+    "application/x-zip-compressed",
 ]
 
 def validate_file_mime(file):
@@ -382,6 +536,8 @@ def validate_file_mime(file):
             return 'text/csv'
         elif filename.endswith(('.xlsx', '.xls')):
             return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        elif filename.endswith('.zip'):
+            return 'application/zip'
         else:
-            raise ValueError(f"Unsupported file type. Only CSV and Excel files are accepted. Filename: {filename}")
+            raise ValueError(f"Unsupported file type. Only CSV, Excel, and ZIP files are accepted. Filename: {filename}")
 
