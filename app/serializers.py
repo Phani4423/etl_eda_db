@@ -6,11 +6,43 @@ from .models import UploadedFile, WebhookLog
 class FileUploadSerializer(serializers.Serializer):
     """
     Serializer for file upload ETL.
-    - file: uploaded file (CSV / JSON / XML / Excel)
-    - table_name: optional MySQL table name
+    - file: uploaded file (CSV / Excel)
     """
     file = serializers.FileField()
-    table_name = serializers.CharField(required=False, allow_blank=True)
+
+
+class MultiFileUploadSerializer(serializers.Serializer):
+    """
+    Serializer for multi-file upload ETL.
+    - files: list of uploaded files (CSV / JSON / XML / Excel)
+    Each file is processed independently with unique file_id and table_name.
+    """
+    files = serializers.ListField(
+        child=serializers.FileField(),
+        allow_empty=False,
+        help_text="List of files to upload (CSV, JSON, XML, Excel)"
+    )
+
+
+class SwaggerFileUploadSerializer(serializers.Serializer):
+    """
+    Swagger-only serializer for file upload documentation.
+    This avoids schema generation issues with ListField(FileField()).
+    Used only for OpenAPI documentation, not for actual request processing.
+    """
+    file = serializers.FileField(
+        help_text="Single file to upload (CSV, Excel)",
+        required=False
+    )
+    files = serializers.CharField(
+        help_text="Multiple files to upload (use files[] parameter in form-data)",
+        required=False
+    )
+    table_name = serializers.CharField(
+        help_text="Optional table name for single file upload",
+        required=False
+    )
+    
 
 
 

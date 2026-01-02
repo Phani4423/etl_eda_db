@@ -22,9 +22,7 @@ from drf_yasg import openapi
 
 
 def get_schema_view_with_permissions():
-    """Get schema view with permission-based generator"""
-    from app.schema import PermissionBasedSchemaGenerator
-
+    """Get schema view with default generator"""
     return get_schema_view(
         openapi.Info(
             title="ETL API Documentation",
@@ -42,7 +40,6 @@ def get_schema_view_with_permissions():
         ),
         public=True,
         permission_classes=(permissions.AllowAny,),
-        generator_class=PermissionBasedSchemaGenerator,
     )
 
 

@@ -13,6 +13,13 @@ from rest_framework.response import Response
 from .models import UploadedFile, FileDetails, WebhookLog
 from .abac import validate_permissions
 
+# Try to import magic module, set flag for availability
+try:
+    import magic
+    MAGIC_AVAILABLE = True
+except ImportError:
+    MAGIC_AVAILABLE = False
+
 
 class FileService:
     """Service class for file-related operations"""
@@ -128,6 +135,109 @@ class FileService:
             raise Exception("File details not found")
         except Exception as e:
             raise Exception(f"Failed to trigger processing: {str(e)}")
+
+    @staticmethod
+    def process_multi_file_upload(user, files):
+        """
+        Process multiple files for upload.
+        Each file is processed independently with unique file_id and table_name.
+        Returns a summary of results for each file.
+
+        Args:
+            user: User instance
+            files: List of Django file objects
+
+        Returns:
+            dict: Summary with file results and overall status
+        """
+        if not validate_permissions(user, "upload"):
+            raise PermissionError("Access denied by ABAC policy.")
+
+        if not files:
+            raise ValueError("No files provided")
+
+        results = []
+        successful_uploads = 0
+        failed_uploads = 0
+
+        for django_file in files:
+            file_result = {
+                "filename": django_file.name,
+                "status": "accepted",
+                "file_id": None,
+                "task_id": None,
+                "error": None
+            }
+
+            try:
+                # Generate unique file_id and safe table_name
+                file_id = str(uuid.uuid4())
+                safe_table_name = f"staging_{uuid.uuid4().hex}"
+
+                # Validate file MIME type
+                try:
+                    file_type = validate_file_mime(django_file)
+                except ValueError as e:
+                    file_result["status"] = "failed"
+                    file_result["error"] = str(e)
+                    failed_uploads += 1
+                    results.append(file_result)
+                    continue
+
+                # Save file to temporary location
+                import os
+                import tempfile
+
+                temp_dir = tempfile.gettempdir()
+                temp_file_path = os.path.join(temp_dir, f"{file_id}_{django_file.name}")
+
+                with open(temp_file_path, "wb") as temp_file:
+                    for chunk in django_file.chunks():
+                        temp_file.write(chunk)
+
+                # Store file details via service layer
+                FileService.store_file_details(
+                    user=user,
+                    file_id=file_id,
+                    filename=django_file.name,
+                    table_name=safe_table_name,
+                    file_size=django_file.size,
+                    file_type=file_type,
+                    temp_path=temp_file_path
+                )
+
+                # Trigger background processing
+                processing_result = FileService.trigger_processing(
+                    user=user,
+                    file_id=file_id
+                )
+
+                file_result["file_id"] = file_id
+                file_result["task_id"] = processing_result.get("task_id")
+                successful_uploads += 1
+
+            except Exception as e:
+                file_result["status"] = "failed"
+                file_result["error"] = str(e)
+                failed_uploads += 1
+
+            results.append(file_result)
+
+        # Determine overall status
+        if successful_uploads > 0 and failed_uploads == 0:
+            overall_status = "all_success"
+        elif successful_uploads > 0 and failed_uploads > 0:
+            overall_status = "partial_success"
+        else:
+            overall_status = "all_failed"
+
+        return {
+            "overall_status": overall_status,
+            "total_files": len(files),
+            "successful_uploads": successful_uploads,
+            "failed_uploads": failed_uploads,
+            "files": results
+        }
 
 
 class ETLService:
@@ -249,3 +359,29 @@ class ETLService:
             raise Exception("File not found")
         except Exception as e:
             raise Exception(f"Failed to promote to main: {str(e)}")
+
+ALLOWED_MIME_TYPES = [
+    "text/csv",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+]
+
+def validate_file_mime(file):
+    if MAGIC_AVAILABLE:
+        mime = magic.from_buffer(file.read(2048), mime=True)
+        file.seek(0)
+
+        if mime not in ALLOWED_MIME_TYPES:
+            raise ValueError(f"Unsupported file type: {mime}")
+
+        return mime
+    else:
+        # Fallback validation based on file extension for testing
+        filename = file.name.lower()
+        if filename.endswith('.csv'):
+            return 'text/csv'
+        elif filename.endswith(('.xlsx', '.xls')):
+            return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        else:
+            raise ValueError(f"Unsupported file type. Only CSV and Excel files are accepted. Filename: {filename}")
+

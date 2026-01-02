@@ -168,7 +168,6 @@ SWAGGER_SETTINGS = {
             'description': 'Token-based authentication. Enter as: Token <your_token>'
         }
     },
-    'DEFAULT_SCHEMA_CLASS': 'app.schema.PermissionBasedSchemaGenerator',
     'USE_SESSION_AUTH': False,
 }
 
