@@ -117,7 +117,7 @@ class FileDetails(models.Model):
     filename = models.CharField(max_length=255)
     table_name = models.CharField(max_length=255, blank=True, null=True)
     file_size = models.PositiveIntegerField()  # File size in bytes
-    file_type = models.CharField(max_length=50)  # File extension or type
+    file_type = models.CharField(max_length=255)  # File extension or type
     temp_path = models.CharField(max_length=500)  # Temporary file path
     source = models.CharField(max_length=50, default='file_upload')  # 'file_upload'
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
@@ -154,7 +154,7 @@ class WebhookLog(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     source = models.CharField(max_length=50)  # 'file_upload' or 'random_users'
     file_size = models.PositiveIntegerField(blank=True, null=True)  # File size in bytes
-    file_type = models.CharField(max_length=50, blank=True, null=True)  # File extension or type
+    file_type = models.CharField(max_length=255, blank=True, null=True)  # File extension or type
     table_name = models.CharField(max_length=255, blank=True, null=True)  # Target table name
     count = models.PositiveIntegerField(blank=True, null=True)  # For random_users, number of users to fetch
     task_id = models.CharField(max_length=255, blank=True, null=True)  # Celery task ID for tracking

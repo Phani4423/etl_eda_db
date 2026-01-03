@@ -241,31 +241,34 @@ class FileService:
 
     @staticmethod
     def process_zip_upload(user, zip_file):
-        """
-        Process ZIP file upload by extracting and processing CSV/Excel files inside.
-        Each valid file is processed independently with unique file_id and table_name.
-        Invalid files (non-CSV/Excel) are skipped with error messages but don't stop processing.
 
-        Args:
-            user: User instance
-            zip_file: Django ZIP file object
-
-        Returns:
-            dict: Summary with file results and overall status
-        """
+        # 1️ ABAC permission check
         if not validate_permissions(user, "upload"):
             raise PermissionError("Access denied by ABAC policy.")
 
+        # 2️⃣ Validate uploaded file is a ZIP
+        zip_mime = validate_file_mime(zip_file)
+        if zip_mime not in [
+            "application/zip",
+            "application/x-zip-compressed"
+        ]:
+            raise ValueError("Only ZIP files are accepted")
+
+        # 3️⃣ Ensure magic is available
+        if not MAGIC_AVAILABLE:
+            raise ValueError("Magic library is not available for file validation")
+
         import zipfile
-        import io
         import tempfile
         import os
+        import io
+        import pandas as pd
 
         results = []
         successful_uploads = 0
         failed_uploads = 0
 
-        # Save ZIP file to temporary location
+        # 4️⃣ Save ZIP to temp location
         temp_dir = tempfile.gettempdir()
         zip_file_id = str(uuid.uuid4())
         zip_temp_path = os.path.join(temp_dir, f"{zip_file_id}_{zip_file.name}")
@@ -275,12 +278,10 @@ class FileService:
                 temp_file.write(chunk)
 
         try:
-            # Extract ZIP file
-            with zipfile.ZipFile(zip_temp_path, 'r') as zip_ref:
-                # Get list of files in ZIP
+            # 5️⃣ Extract ZIP
+            with zipfile.ZipFile(zip_temp_path, "r") as zip_ref:
                 file_list = zip_ref.namelist()
 
-                # Check if ZIP is empty
                 if not file_list:
                     raise ValueError("No files provided")
 
@@ -295,52 +296,84 @@ class FileService:
 
                     try:
                         # Skip directories
-                        if file_name.endswith('/'):
+                        if file_name.endswith("/"):
                             continue
 
-                        # Extract file to memory
+                        # Read file content
                         with zip_ref.open(file_name) as extracted_file:
                             file_content = extracted_file.read()
 
                         # Skip empty files
-                        if len(file_content) == 0:
+                        if not file_content:
                             file_result["status"] = "skipped"
                             file_result["error"] = "Empty file inside ZIP"
                             failed_uploads += 1
                             results.append(file_result)
                             continue
 
-                        # Create a file-like object for validation
-                        file_like = io.BytesIO(file_content)
-                        file_like.name = file_name
+                        # 6️ Content-based validation using magic
+                        inner_mime = magic.from_buffer(file_content, mime=True)
 
-                        # Validate file extension (only CSV and Excel allowed inside ZIP)
-                        file_extension = file_name.split('.')[-1].lower() if '.' in file_name else 'unknown'
-                        if file_extension not in ['csv', 'xlsx', 'xls']:
+                        ALLOWED_MIME_TYPES = [
+                            "text/plain",  # CSV
+                            "application/vnd.ms-excel",
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        ]
+
+                        if inner_mime not in ALLOWED_MIME_TYPES:
                             file_result["status"] = "skipped"
-                            file_result["error"] = f"Unsupported file type inside ZIP: {file_extension}. Only CSV and Excel files are processed."
+                            file_result["error"] = (
+                                f"Unsupported file content inside ZIP: {inner_mime}. "
+                                "Only CSV or Excel files are allowed."
+                            )
                             failed_uploads += 1
                             results.append(file_result)
                             continue
 
-                        # Generate unique file_id and safe table_name for this extracted file
+                        # 7️⃣ Pandas try-read validation (PREVENT failed_parsing)
+                        try:
+                            if inner_mime == "text/plain":
+                                # CSV validation
+                                pd.read_csv(io.BytesIO(file_content), nrows=5)
+                            else:
+                                # Excel validation - try different engines
+                                excel_valid = False
+                                for engine in ['openpyxl', 'xlrd']:
+                                    try:
+                                        pd.read_excel(io.BytesIO(file_content), nrows=5, engine=engine)
+                                        excel_valid = True
+                                        break
+                                    except Exception:
+                                        continue
+                                if not excel_valid:
+                                    raise Exception("No Excel engine could read the file")
+                        except Exception:
+                            file_result["status"] = "skipped"
+                            file_result["error"] = "File content is not valid tabular data"
+                            failed_uploads += 1
+                            results.append(file_result)
+                            continue
+
+                        # 8️ Generate identifiers
                         file_id = str(uuid.uuid4())
                         safe_table_name = f"staging_{uuid.uuid4().hex}"
 
-                        # Determine file type
-                        if file_extension == 'csv':
-                            file_type = 'text/csv'
-                        else:  # xlsx or xls
-                            file_type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+                        # 9️ Determine file type
+                        if inner_mime == "text/plain":
+                            file_type = "text/csv"
+                        else:
+                            file_type = inner_mime
 
-                        # Save extracted file to temporary location
-                        # Sanitize filename to remove directory separators
-                        safe_filename = file_name.replace('/', '_').replace('\\', '_')
-                        extracted_temp_path = os.path.join(temp_dir, f"{file_id}_{safe_filename}")
+                        #  Save extracted file to temp location
+                        safe_filename = file_name.replace("/", "_").replace("\\", "_")
+                        extracted_temp_path = os.path.join(
+                            temp_dir, f"{file_id}_{safe_filename}"
+                        )
+
                         with open(extracted_temp_path, "wb") as temp_file:
                             temp_file.write(file_content)
 
-                        # Store file details via service layer
+                        #  Store metadata
                         FileService.store_file_details(
                             user=user,
                             file_id=file_id,
@@ -351,7 +384,7 @@ class FileService:
                             temp_path=extracted_temp_path
                         )
 
-                        # Trigger background processing
+                        #  Trigger background processing
                         processing_result = FileService.trigger_processing(
                             user=user,
                             file_id=file_id
@@ -370,12 +403,13 @@ class FileService:
 
         except zipfile.BadZipFile:
             raise ValueError("Invalid ZIP file")
+
         finally:
-            # Clean up ZIP temp file
+            # Cleanup ZIP temp file
             if os.path.exists(zip_temp_path):
                 os.remove(zip_temp_path)
 
-        # Determine overall status
+        # 1️⃣3️⃣ Overall status
         if successful_uploads > 0 and failed_uploads == 0:
             overall_status = "all_success"
         elif successful_uploads > 0 and failed_uploads > 0:
@@ -390,7 +424,6 @@ class FileService:
             "failed_uploads": failed_uploads,
             "files": results
         }
-
 
 class ETLService:
     """Service class for ETL-related operations"""
@@ -559,7 +592,7 @@ class ETLService:
             raise Exception(f"Failed to promote to main: {str(e)}")
 
 ALLOWED_MIME_TYPES = [
-    "text/csv",
+    "text/plain",  # For CSV files (detected as plain text)
     "application/vnd.ms-excel",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     "application/zip",
@@ -567,23 +600,14 @@ ALLOWED_MIME_TYPES = [
 ]
 
 def validate_file_mime(file):
-    if MAGIC_AVAILABLE:
-        mime = magic.from_buffer(file.read(2048), mime=True)
-        file.seek(0)
+    if not MAGIC_AVAILABLE:
+        raise ValueError("Magic library is not available. File validation cannot proceed without content-based MIME detection.")
 
-        if mime not in ALLOWED_MIME_TYPES:
-            raise ValueError(f"Unsupported file type: {mime}")
+    mime = magic.from_buffer(file.read(2048), mime=True)
+    file.seek(0)
 
-        return mime
-    else:
-        # Fallback validation based on file extension for testing
-        filename = file.name.lower()
-        if filename.endswith('.csv'):
-            return 'text/csv'
-        elif filename.endswith(('.xlsx', '.xls')):
-            return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-        elif filename.endswith('.zip'):
-            return 'application/zip'
-        else:
-            raise ValueError(f"Unsupported file type. Only CSV, Excel, and ZIP files are accepted. Filename: {filename}")
+    if mime not in ALLOWED_MIME_TYPES:
+        raise ValueError(f"Unsupported file type: {mime}")
+
+    return mime
 

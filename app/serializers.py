@@ -3,15 +3,6 @@ from rest_framework import serializers
 from .models import UploadedFile, WebhookLog
 
 
-class FileUploadSerializer(serializers.Serializer):
-    """
-    Serializer for single file upload ETL.
-    - file: uploaded file (CSV, XLSX, XLS)
-    - table_name: optional target table name
-    """
-    file = serializers.FileField()
-    table_name = serializers.CharField(required=False, allow_blank=True)
-
 
 class ZipFileUploadSerializer(serializers.Serializer):
     """

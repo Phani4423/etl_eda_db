@@ -10,3 +10,5 @@ redis
 django-celery-results
 mysqlclient  # if you switch to MySQL
 django-cors-headers
+openpyxl
+xlrd

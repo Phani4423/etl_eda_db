@@ -235,7 +235,6 @@ def load_file_to_dataframe(django_file):
         ("csv", lambda c: pd.read_csv(io.BytesIO(c))),
         ("json", lambda c: pd.read_json(io.BytesIO(c))),
         ("xml", lambda c: pd.read_xml(io.BytesIO(c))),
-        ("excel", lambda c: pd.read_excel(io.BytesIO(c))),
     ]
 
     last_error = None
@@ -246,6 +245,17 @@ def load_file_to_dataframe(django_file):
             #  small TRANSFORM step: add uploaded_at metadata
             df["uploaded_at"] = datetime.utcnow()
             return df, fmt
+        except Exception as e:
+            last_error = e
+            continue
+
+    # Try Excel with different engines
+    excel_engines = ['openpyxl', 'xlrd']
+    for engine in excel_engines:
+        try:
+            df = pd.read_excel(io.BytesIO(content), engine=engine)
+            df["uploaded_at"] = datetime.utcnow()
+            return df, "excel"
         except Exception as e:
             last_error = e
             continue
@@ -273,7 +283,7 @@ class FileUploadAPIView(generics.GenericAPIView):
         operation_description=(
             "Upload a ZIP file for ETL processing. "
             "Use multipart/form-data. "
-            "The ZIP file should contain CSV/Excel files to be processed."
+            "The ZIP file should contain CSV/Excel files."
         ),
         manual_parameters=[
             openapi.Parameter(
@@ -287,49 +297,42 @@ class FileUploadAPIView(generics.GenericAPIView):
         consumes=["multipart/form-data"],
     )
     def post(self, request, *args, **kwargs):
-        # ABAC: Only allow if user has permission to upload
         user = request.user
+
+        # ABAC permission check
         if not validate_permissions(user, "upload"):
             return Response(
                 {"error": "Access denied by ABAC policy."},
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        # Validate ZIP file upload
+        # Serializer validation
         serializer = ZipFileUploadSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        serializer.is_valid(raise_exception=True)
 
         django_file = serializer.validated_data["file"]
 
-        # Validate file extension - only ZIP files allowed
-        file_extension = django_file.name.split('.')[-1].lower() if '.' in django_file.name else 'unknown'
-        if file_extension != 'zip':
-            return Response(
-                {"error": "Only ZIP files are accepted"},
-                status=status.HTTP_400_BAD_REQUEST
+        try:
+            from .services import FileService
+
+            result = FileService.process_zip_upload(
+                user=user,
+                zip_file=django_file
             )
 
-        try:
-            # Process ZIP file upload via service
-            from .services import FileService
-            result = FileService.process_zip_upload(user=user, zip_file=django_file)
-
-            # Return appropriate status based on overall result
             if result["overall_status"] == "all_success":
                 status_code = status.HTTP_202_ACCEPTED
             elif result["overall_status"] == "partial_success":
-                status_code = status.HTTP_207_MULTI_STATUS  # Partial success
+                status_code = status.HTTP_207_MULTI_STATUS
             else:
                 status_code = status.HTTP_400_BAD_REQUEST
 
             return Response(result, status=status_code)
 
+        except ValueError as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
-            return Response(
-                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
-
+            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 class DatabaseRecordsAPIView(APIView):
     """

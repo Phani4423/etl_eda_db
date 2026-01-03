@@ -1,10 +1,11 @@
-# Refactor ETL System for Manual Promotion Only
+# TODO: Fix file_type field in Django models for Excel uploads
 
-## Tasks to Complete:
-- [x] Update app/views.py: Remove checks for 'staging_completed' and 'temp_completed', only allow promotion from WAITING_FOR_CONFIRMATION
-- [x] Update app/services.py: Remove references to 'temp_completed' and 'stored_in_main_db'
-- [x] Update test files to expect WAITING_FOR_CONFIRMATION → PROMOTED flow
-- [x] Ensure UploadedFile status is set to PROMOTED on successful promotion
-- [x] Update tests to reflect upload → TEMP DB load → WAITING_FOR_CONFIRMATION → manual promote → PROMOTED
-- [x] Remove or rewrite tests expecting automatic promotion
-- [ ] Restart Celery and verify workflow
+## Steps to Complete:
+- [x] Update FileDetails.file_type to models.CharField(max_length=255)
+- [x] Update WebhookLog.file_type to models.CharField(max_length=255, blank=True, null=True)
+- [ ] Generate Django migrations using `python manage.py makemigrations`
+- [ ] Apply migrations using `python manage.py migrate`
+- [ ] Verify the changes by checking the database schema or running tests
+
+## Explanation:
+Excel MIME types (e.g., "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" for .xlsx) are longer than CSV MIME types ("text/csv"), causing "Data too long" errors in the database. Updating to CharField(max_length=255) ensures sufficient space while maintaining security and compatibility.

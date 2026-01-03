@@ -75,27 +75,94 @@ def process_temp_db_task(self, file_id):
             file_bytes = f.read()
 
         # Parse file
-        parsers = [
-            lambda c: pd.read_csv(io.BytesIO(c)),
-            lambda c: pd.read_json(io.BytesIO(c)),
-            lambda c: pd.read_xml(io.BytesIO(c)),
-            lambda c: pd.read_excel(io.BytesIO(c)),
-        ]
-
         df = None
         last_error = None
+        parsing_attempts = []
 
-        for parser in parsers:
+        # First try to decode as UTF-8 and parse as CSV
+        try:
+            file_text = file_bytes.decode('utf-8')
+            df = pd.read_csv(io.StringIO(file_text))
+            df["uploaded_at"] = datetime.utcnow()
+            parsing_attempts.append("CSV from decoded UTF-8: SUCCESS")
+        except Exception as e:
+            parsing_attempts.append(f"CSV from decoded UTF-8: FAILED - {str(e)}")
+            last_error = e
+
+        # If that failed, try CSV without specifying encoding (pandas auto-detect)
+        if df is None:
             try:
-                df = parser(file_bytes)
+                df = pd.read_csv(io.BytesIO(file_bytes))
                 df["uploaded_at"] = datetime.utcnow()
-                break
+                parsing_attempts.append("CSV auto-detect: SUCCESS")
             except Exception as e:
+                parsing_attempts.append(f"CSV auto-detect: FAILED - {str(e)}")
                 last_error = e
+
+        # If auto-detect failed, try CSV with different encodings
+        if df is None:
+            csv_encodings = ['utf-8', 'utf-8-sig', 'utf-16', 'utf-32', 'latin1', 'iso-8859-1', 'cp1252', 'cp1251']
+            for encoding in csv_encodings:
+                try:
+                    df = pd.read_csv(io.BytesIO(file_bytes), encoding=encoding)
+                    df["uploaded_at"] = datetime.utcnow()
+                    parsing_attempts.append(f"CSV with {encoding}: SUCCESS")
+                    break
+                except Exception as e:
+                    parsing_attempts.append(f"CSV with {encoding}: FAILED - {str(e)}")
+                    last_error = e
+                    continue
+
+            # If still failed, try with different separators
+            if df is None:
+                separators = [';', '\t', '|']
+                for sep in separators:
+                    try:
+                        df = pd.read_csv(io.BytesIO(file_bytes), sep=sep)
+                        df["uploaded_at"] = datetime.utcnow()
+                        parsing_attempts.append(f"CSV with separator '{sep}': SUCCESS")
+                        break
+                    except Exception as e:
+                        parsing_attempts.append(f"CSV with separator '{sep}': FAILED - {str(e)}")
+                        last_error = e
+                        continue
+
+        # If CSV failed, try other formats
+        if df is None:
+            parsers = [
+                ("JSON", lambda c: pd.read_json(io.BytesIO(c))),
+                ("XML", lambda c: pd.read_xml(io.BytesIO(c))),
+            ]
+
+            for format_name, parser in parsers:
+                try:
+                    df = parser(file_bytes)
+                    df["uploaded_at"] = datetime.utcnow()
+                    parsing_attempts.append(f"{format_name}: SUCCESS")
+                    break
+                except Exception as e:
+                    parsing_attempts.append(f"{format_name}: FAILED - {str(e)}")
+                    last_error = e
+
+            # Try Excel with different engines
+            if df is None:
+                excel_engines = ['openpyxl', 'xlrd']
+                for engine in excel_engines:
+                    try:
+                        df = pd.read_excel(io.BytesIO(file_bytes), engine=engine)
+                        df["uploaded_at"] = datetime.utcnow()
+                        parsing_attempts.append(f"Excel with {engine}: SUCCESS")
+                        break
+                    except Exception as e:
+                        parsing_attempts.append(f"Excel with {engine}: FAILED - {str(e)}")
+                        last_error = e
 
         if df is None:
             webhook.status = 'failed_parsing'
-            webhook.validation_errors = {"error": f"Unsupported or unreadable file format. Last error: {last_error}"}
+            webhook.validation_errors = {
+                "error": f"Unsupported or unreadable file format. Last error: {last_error}",
+                "parsing_attempts": parsing_attempts
+            }
             webhook.save()
             return {
                 "status": "error",
