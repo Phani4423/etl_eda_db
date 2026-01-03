@@ -92,8 +92,8 @@ class Policy(models.Model):
 class UploadedFile(models.Model):
     STATUS_CHOICES = [
         ('PENDING', 'Pending'),
-        ('TEMP_COMPLETED', 'Temp Completed'),
-        ('SUCCESS', 'Success'),
+        ('WAITING_FOR_CONFIRMATION', 'Waiting for Confirmation'),
+        ('PROMOTED', 'Promoted'),
     ]
 
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
@@ -101,7 +101,7 @@ class UploadedFile(models.Model):
     uploaded_at = models.DateTimeField(auto_now_add=True)
     table_name = models.CharField(max_length=255, blank=True, null=True)
     rows_added = models.IntegerField(default=0)
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='PENDING')
+    status = models.CharField(max_length=25, choices=STATUS_CHOICES, default='PENDING')
     validation_result = models.CharField(max_length=50, blank=True, null=True)  # 'passed', 'failed', etc.
     completed_at = models.DateTimeField(blank=True, null=True)  # When TEMP_COMPLETED
     promoted_at = models.DateTimeField(blank=True, null=True)  # When promoted to MAIN
@@ -133,13 +133,10 @@ class WebhookLog(models.Model):
     STATUS_CHOICES = [
         ('pending', 'Pending'),
         ('processing', 'Processing'),
-        ('staging_completed', 'Staging Completed'),
-        ('validated', 'Validated'),
-        ('stored_in_main_db', 'Stored in Main DB'),
+        ('WAITING_FOR_CONFIRMATION', 'Waiting for Confirmation'),
         ('failed', 'Failed'),
         ('failed_parsing', 'Failed Parsing'),
         ('failed_validation', 'Failed Validation'),
-        ('promotion_failed', 'Promotion Failed'),
         ('permission_denied', 'Permission Denied'),
     ]
 
@@ -161,7 +158,7 @@ class WebhookLog(models.Model):
     table_name = models.CharField(max_length=255, blank=True, null=True)  # Target table name
     count = models.PositiveIntegerField(blank=True, null=True)  # For random_users, number of users to fetch
     task_id = models.CharField(max_length=255, blank=True, null=True)  # Celery task ID for tracking
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')  # Task status
+    status = models.CharField(max_length=30, choices=STATUS_CHOICES, default='pending')  # Task status
     stage = models.CharField(max_length=20, choices=STAGE_CHOICES, default='etl')  # Webhook stage
     file_path = models.CharField(max_length=500, blank=True, null=True)  # Path to stored file for file_upload
     parent_webhook = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True)  # Link to ETL webhook for validation stage

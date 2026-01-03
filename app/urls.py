@@ -5,7 +5,8 @@ from .views import (
     UploadedFileListAPIView, DatabaseRecordsAPIView, UserManagementAPIView,
     UserPermissionsAPIView, WebhookAPIView, StartProcessingWebhookAPIView,
     StoreMetadataAPIView, PromoteToMainWebhookAPIView, StoreFileDetailsAPIView,
-    TriggerProcessingWebhookAPIView, FetchTempDataAPIView, APIEndpointsAPIView
+    TriggerProcessingWebhookAPIView, FetchTempDataAPIView, APIEndpointsAPIView,
+    ConfirmUploadAPIView
 )
 
 urlpatterns = [
@@ -26,5 +27,6 @@ urlpatterns = [
     path("webhook/<str:file_id>/", WebhookAPIView.as_view(), name="webhook-detail"),
     path("store-file-details/", StoreFileDetailsAPIView.as_view(), name="store-file-details"),
     path("fetch-temp-data/", FetchTempDataAPIView.as_view(), name="fetch-temp-data"),
+    path("confirm-upload/<str:file_id>/", ConfirmUploadAPIView.as_view(), name="confirm-upload"),
     path("api-endpoints/", APIEndpointsAPIView.as_view(), name="api-endpoints"),
 ]

@@ -409,7 +409,7 @@ class ETLService:
 
         try:
             # Get WebhookLog by file_id and check status
-            webhook_log = WebhookLog.objects.get(file_id=file_id, status='temp_completed')
+            webhook_log = WebhookLog.objects.get(file_id=file_id, status='WAITING_FOR_CONFIRMATION')
             if webhook_log.user != user:
                 raise PermissionError("Access denied. File not owned by user.")
 
@@ -431,21 +431,67 @@ class ETLService:
             # Convert to list of dicts
             data = df.replace({np.nan: None}).to_dict(orient='records')
 
-            # Send data to promotion service
-            promotion_result = ETLService.promote_to_main(user, file_id, data)
-
             return {
-                "message": "Data fetched from TEMP DB and sent to promotion",
+                "message": "Data fetched from TEMP DB successfully",
                 "file_id": file_id,
-                "rows_sent": len(data),
-                "status": "DATA_SENT_TO_PROMOTION",
-                "promotion_result": promotion_result
+                "rows_fetched": len(data),
+                "data": data,
+                "status": "DATA_FETCHED"
             }
 
         except WebhookLog.DoesNotExist:
             raise Exception("File not found or not ready for data fetch")
         except Exception as e:
             raise Exception(f"Failed to fetch temp data: {str(e)}")
+
+    @staticmethod
+    def fetch_main_data(user, file_id):
+        """
+        Fetch data from MAIN DB for force re-promotion.
+        Accepts file_id and validates user has access.
+        """
+        if not validate_permissions(user, "upload"):
+            raise PermissionError("Access denied by ABAC policy.")
+
+        if not file_id:
+            raise ValueError("file_id is required")
+
+        try:
+            # Get WebhookLog by file_id
+            webhook_log = WebhookLog.objects.get(file_id=file_id)
+            if webhook_log.user != user:
+                raise PermissionError("Access denied. File not owned by user.")
+
+            table_name = webhook_log.table_name
+
+            # Fetch data from MAIN DB
+            ETL_MAIN_DB_URL = "mysql+pymysql://root:root@localhost:3306/etl_main_db"
+            etl_main_engine = create_engine(ETL_MAIN_DB_URL, echo=False, future=True)
+            query = f"SELECT * FROM `{table_name}`"
+            df = pd.read_sql(query, etl_main_engine)
+
+            if df.empty:
+                raise ValueError("No data found in MAIN DB")
+
+            # Convert datetime columns to strings to make them JSON serializable
+            for col in df.select_dtypes(include=['datetime', 'datetime64']).columns:
+                df[col] = df[col].astype(str)
+
+            # Convert to list of dicts
+            data = df.replace({np.nan: None}).to_dict(orient='records')
+
+            return {
+                "message": "Data fetched from MAIN DB successfully",
+                "file_id": file_id,
+                "rows_fetched": len(data),
+                "data": data,
+                "status": "DATA_FETCHED"
+            }
+
+        except WebhookLog.DoesNotExist:
+            raise Exception("File not found")
+        except Exception as e:
+            raise Exception(f"Failed to fetch main data: {str(e)}")
 
     @staticmethod
     def promote_to_main(user, file_id, data):
@@ -483,17 +529,17 @@ class ETLService:
                 df.to_sql(table_name, con=conn, if_exists="replace", index=False)
 
             # Update WebhookLog
-            webhook_log.status = 'stored_in_main_db'
+            webhook_log.status = 'SUCCESS'
             webhook_log.save()
 
             # Update UploadedFile
             uploaded_file = UploadedFile.objects.filter(
                 user=user,
                 table_name=table_name,
-                status='TEMP_COMPLETED'
+                status='WAITING_FOR_CONFIRMATION'
             ).first()
             if uploaded_file:
-                uploaded_file.status = 'SUCCESS'
+                uploaded_file.status = 'PROMOTED'
                 uploaded_file.promoted_at = timezone.now()
                 uploaded_file.validation_result = 'passed'
                 uploaded_file.save()

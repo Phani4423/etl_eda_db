@@ -70,6 +70,7 @@ class UploadedFileListAPIView(generics.ListAPIView):
             "uploaded_at",
             "table_name",
             "rows_added",
+            "status",
             "user__username",
             "user__organizations__name",
         )
@@ -281,13 +282,6 @@ class FileUploadAPIView(generics.GenericAPIView):
                 type=openapi.TYPE_FILE,
                 description="Upload a ZIP file containing CSV/Excel files.",
                 required=True,
-            ),
-            openapi.Parameter(
-                name="table_name",
-                in_=openapi.IN_FORM,
-                type=openapi.TYPE_STRING,
-                description="Target table name (optional, default: uploaded_data)",
-                required=False,
             )
         ],
         consumes=["multipart/form-data"],
@@ -307,7 +301,6 @@ class FileUploadAPIView(generics.GenericAPIView):
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
         django_file = serializer.validated_data["file"]
-        table_name = serializer.validated_data.get("table_name") or "uploaded_data"
 
         # Validate file extension - only ZIP files allowed
         file_extension = django_file.name.split('.')[-1].lower() if '.' in django_file.name else 'unknown'
@@ -868,28 +861,19 @@ class StoreMetadataAPIView(APIView):
 
         try:
             # Get WebhookLog by file_id and check status
-            webhook_log = WebhookLog.objects.get(file_id=file_id, status='temp_completed')
+            webhook_log = WebhookLog.objects.get(file_id=file_id, status='WAITING_FOR_CONFIRMATION')
             if webhook_log.user != user:
                 return Response(
                     {"error": "Access denied. File not owned by user."},
                     status=status.HTTP_403_FORBIDDEN,
                 )
 
-            # Automatically trigger fetch-temp-data via service method
-            from .services import ETLService
-
-            try:
-                fetch_result = ETLService.fetch_temp_data(user=user, file_id=file_id)
-            except Exception as e:
-                raise Exception(f"Failed to trigger fetch-temp-data: {str(e)}")
-
-            # Update the webhook status to 'metadata_stored' AFTER successful fetch
-            webhook_log.status = 'metadata_stored'
-            webhook_log.save()
+            # Webhook status is already WAITING_FOR_CONFIRMATION
+            # No need to change status
 
             return Response(
                 {
-                    "message": "Metadata stored successfully, triggering data fetch from TEMP DB",
+                    "message": "Metadata stored successfully",
                     "file_id": file_id,
                     "status": "METADATA_STORED"
                 },
@@ -1171,26 +1155,21 @@ class PromoteToMainWebhookAPIView(APIView):
     """
     POST /webhook/promote-to-main/
 
-    Receives data from FetchTempDataAPIView, validates it, and saves to MAIN DB.
-    Accepts file_id and data, validates user has upload permission.
+    Fetches data from TEMP DB and promotes it to MAIN DB.
+    Accepts only file_id, validates user has upload permission.
     """
 
     permission_classes = [IsAuthenticated]
 
     @swagger_auto_schema(
-        operation_description="Receive data and promote to MAIN database",
+        operation_description="Fetch data from TEMP DB and promote to MAIN database",
         request_body=openapi.Schema(
             type=openapi.TYPE_OBJECT,
-            required=["file_id", "data"],
+            required=["file_id"],
             properties={
                 "file_id": openapi.Schema(
                     type=openapi.TYPE_STRING,
                     description="File ID from upload response"
-                ),
-                "data": openapi.Schema(
-                    type=openapi.TYPE_ARRAY,
-                    items=openapi.Items(type=openapi.TYPE_OBJECT),
-                    description="Data records to save"
                 ),
             },
         ),
@@ -1204,24 +1183,80 @@ class PromoteToMainWebhookAPIView(APIView):
             )
 
         file_id = request.data.get("file_id")
-        data = request.data.get("data")
 
         if not file_id:
             return Response(
                 {"error": "file_id is required"}, status=status.HTTP_400_BAD_REQUEST
             )
 
-        if not data or not isinstance(data, list):
-            return Response(
-                {"error": "data is required and must be a list"}, status=status.HTTP_400_BAD_REQUEST
-            )
-
         try:
-            # Use ETLService to promote data to main DB
-            from .services import ETLService
-            result = ETLService.promote_to_main(user=user, file_id=file_id, data=data)
-            return Response(result, status=status.HTTP_200_OK)
+            # Check current status before attempting promotion
+            from .models import WebhookLog
+            webhook_log = WebhookLog.objects.get(file_id=file_id)
+            if webhook_log.user != user:
+                return Response(
+                    {"error": "Access denied. File not owned by user."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
 
+            current_status = webhook_log.status
+
+            if current_status == 'pending':
+                return Response(
+                    {"error": "File processing has not started yet. Please wait for processing to begin."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            elif current_status == 'processing':
+                return Response(
+                    {"error": "File is currently being processed. Please wait for processing to complete."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            elif current_status == 'WAITING_FOR_CONFIRMATION':
+                # Proceed with promotion
+                from .services import ETLService
+                # First fetch the data from temp DB
+                temp_data = ETLService.fetch_temp_data(user=user, file_id=file_id)
+                if temp_data.get('status') != 'DATA_FETCHED':
+                    return Response({"error": "Failed to fetch data from temp DB"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+                # Then promote the data to main DB
+                result = ETLService.promote_to_main(user=user, file_id=file_id, data=temp_data['data'])
+                return Response(result, status=status.HTTP_200_OK)
+            elif current_status in ['SUCCESS', 'promotion_failed']:
+                # Check if user wants to force re-promotion
+                force_repromote = request.data.get('force_repromote', False)
+                if not force_repromote:
+                    return Response(
+                        {"error": f"File has already been processed. Current status: {current_status}. Set 'force_repromote': true and 'confirm': true to overwrite existing data."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                # Require explicit confirmation for force re-promotion
+                confirm = request.data.get('confirm', False)
+                if not confirm:
+                    return Response(
+                        {"error": "Force re-promotion requires explicit confirmation. Set 'confirm': true to proceed with overwriting existing data."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                # Allow re-promotion if force_repromote and confirm are true - proceed with promotion
+                from .services import ETLService
+                # First fetch the data from main DB for re-promotion
+                main_data = ETLService.fetch_main_data(user=user, file_id=file_id)
+                if main_data.get('status') != 'DATA_FETCHED':
+                    return Response({"error": "Failed to fetch data from main DB"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+                # Then promote the data to main DB
+                result = ETLService.promote_to_main(user=user, file_id=file_id, data=main_data['data'])
+                return Response(result, status=status.HTTP_200_OK)
+            else:
+                return Response(
+                    {"error": f"File is in an invalid state for promotion. Current status: {current_status}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        except WebhookLog.DoesNotExist:
+            return Response(
+                {"error": "File not found"}, status=status.HTTP_404_NOT_FOUND
+            )
         except Exception as e:
             return Response(
                 {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -1343,3 +1378,77 @@ class UserPermissionsAPIView(APIView):
                 "allowed_operations": allowed_ops,
             }
         )
+
+
+class ConfirmUploadAPIView(APIView):
+    """
+    POST /api/confirm-upload/<file_id>/
+
+    Confirms upload by updating status to WAITING_FOR_CONFIRMATION.
+    Does NOT automatically promote to MAIN DB - requires separate call to promotion endpoint.
+    Accepts file_id in URL path, validates status is WAITING_FOR_CONFIRMATION.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    @swagger_auto_schema(
+        operation_description="Confirm upload and mark as ready for manual promotion to MAIN DB",
+        responses={
+            200: openapi.Response("Upload confirmed - ready for manual promotion"),
+            403: openapi.Response("Access denied"),
+            404: openapi.Response("File not found or not ready for confirmation"),
+            500: openapi.Response("Internal server error")
+        },
+    )
+    def post(self, request, file_id):
+        user = request.user
+        if not validate_permissions(user, "upload"):
+            return Response(
+                {"error": "Access denied by ABAC policy."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        try:
+            # Get WebhookLog by file_id and check status
+            webhook_log = WebhookLog.objects.get(file_id=file_id, status='WAITING_FOR_CONFIRMATION')
+            if webhook_log.user != user:
+                return Response(
+                    {"error": "Access denied. File not owned by user."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+            # Check if UploadedFile has WAITING_FOR_CONFIRMATION status
+            uploaded_file = UploadedFile.objects.filter(
+                user=user,
+                filename=webhook_log.file_name,
+                status='WAITING_FOR_CONFIRMATION'
+            ).first()
+
+            if not uploaded_file:
+                return Response(
+                    {"error": "File not ready for confirmation"},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            # Webhook status is already WAITING_FOR_CONFIRMATION, no need to change
+            # Do NOT trigger automatic promotion - let user manually promote via /webhook/promote-to-main/
+
+            return Response(
+                {
+                    "message": "Upload confirmed successfully. Use POST /webhook/promote-to-main/ to manually promote to MAIN DB.",
+                    "file_id": file_id,
+                    "status": "CONFIRMED",
+                    "next_step": "Call POST /webhook/promote-to-main/ with file_id to promote to MAIN DB"
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        except WebhookLog.DoesNotExist:
+            return Response(
+                {"error": "File not found or not ready for confirmation"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        except Exception as e:
+            return Response(
+                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )

@@ -120,12 +120,12 @@ def process_temp_db_task(self, file_id):
 
         # Update UploadedFile
         uploaded_file.rows_added = len(df)
-        uploaded_file.status = 'TEMP_COMPLETED'
+        uploaded_file.status = 'WAITING_FOR_CONFIRMATION'
         uploaded_file.completed_at = timezone.now()
         uploaded_file.save()
 
         # Update webhook
-        webhook.status = 'temp_completed'
+        webhook.status = 'WAITING_FOR_CONFIRMATION'
         webhook.row_count = len(df)
         webhook.database = 'new_etl_db'
         webhook.metadata = {
@@ -139,25 +139,11 @@ def process_temp_db_task(self, file_id):
         if os.path.exists(webhook.file_path):
             os.remove(webhook.file_path)
 
-        # Automatically trigger Fetch Temp Data via service method
-        from .services import ETLService
-
-        print(f"🔗 TASK TRIGGERING FETCH-TEMP-DATA SERVICE METHOD")
-        print(f"📤 REQUEST DATA: {{'file_id': '{file_id}'}}")
-
-        try:
-            fetch_result = ETLService.fetch_temp_data(user=user, file_id=file_id)
-            print(f"✅ FETCH-TEMP-DATA SERVICE METHOD CALLED SUCCESSFULLY")
-            print(f"📥 FETCH-TEMP-DATA RESULT: {fetch_result}")
-        except Exception as e:
-            print(f"❌ Failed to trigger fetch-temp-data: {e}")
-            raise Exception(f"Failed to trigger fetch-temp-data: {e}")
-
         return {
             "status": "success",
             "rows": len(df),
             "table": table_name,
-            "message": "Data stored in TEMP DB successfully, triggering MAIN DB promotion"
+            "message": "Data stored in TEMP DB successfully, waiting for confirmation to promote to MAIN DB"
         }
 
     except Exception as e:
@@ -287,137 +273,4 @@ def log_file_upload_task(self, user_id, file_type, file_count, organization):
 
 
 
-@shared_task(bind=True)
-def validate_and_promote_task(self, staging_webhook_id):
-    """
-    Validate data from new_etl_db and promote to main_db if validation passes.
-    """
-    from app.models import WebhookLog, UploadedFile
-    import sqlalchemy
 
-    try:
-        staging_webhook = WebhookLog.objects.get(id=staging_webhook_id)
-        user = staging_webhook.user
-
-        if not validate_permissions(user, "upload"):
-            staging_webhook.status = 'permission_denied'
-            staging_webhook.validation_errors = {"error": "Permission denied by ABAC"}
-            staging_webhook.save()
-            return {"status": "error", "message": "Permission denied by ABAC"}
-
-        # Update status to processing
-        staging_webhook.status = 'processing'
-        staging_webhook.save()
-
-        table_name = staging_webhook.table_name
-
-        # Validation passed (only ABAC permission check performed), promote to main_db
-        staging_webhook.status = 'validated'
-        staging_webhook.save()
-
-        # Update UploadedFile validation_result
-        uploaded_file = UploadedFile.objects.filter(
-            user=user,
-            table_name=table_name
-        ).order_by('-uploaded_at').first()
-        if uploaded_file:
-            uploaded_file.validation_result = 'passed'
-            uploaded_file.save()
-
-        # Chain to promote task
-        promote_task = promote_to_main_db_task.apply_async(args=[staging_webhook_id])
-
-        return {"status": "validated", "message": "Data validated successfully, promoting to main database"}
-
-    except Exception as e:
-        try:
-            staging_webhook.status = 'failed'
-            staging_webhook.validation_errors = {"error": str(e)}
-            staging_webhook.save()
-        except:
-            pass
-        return {"status": "error", "message": str(e)}
-
-
-@shared_task(bind=True)
-def promote_to_main_db_task(self, file_id):
-    """
-    Celery Task #2 - MAIN DB Promotion
-    Read data from TEMP database, re-validate business rules,
-    insert into MAIN database with transactions and rollback on failure.
-    Update UploadedFile.status = SUCCESS.
-    """
-    from app.models import WebhookLog, UploadedFile
-    from django.utils import timezone
-    from django.db import transaction
-
-    try:
-        # Get webhook log by file_id
-        webhook = WebhookLog.objects.get(file_id=file_id)
-        user = webhook.user
-
-        if not validate_permissions(user, "upload"):
-            webhook.status = 'permission_denied'
-            webhook.validation_errors = {"error": "Permission denied by ABAC"}
-            webhook.save()
-            return {"status": "error", "message": "Permission denied by ABAC"}
-
-        # Check if status is TEMP_COMPLETED
-        uploaded_file = UploadedFile.objects.filter(
-            user=user,
-            filename=webhook.file_name,
-            status='TEMP_COMPLETED'
-        ).first()
-
-        if not uploaded_file:
-            webhook.status = 'failed'
-            webhook.validation_errors = {"error": "File not ready for promotion"}
-            webhook.save()
-            return {"status": "error", "message": "File not ready for promotion"}
-
-        table_name = webhook.table_name
-
-        # Engines for both databases
-        temp_engine = get_engine()  # TEMP DB
-        main_db_url = f"mysql+pymysql://{MYSQL_USER}:{MYSQL_PASSWORD}@{MYSQL_HOST}:{MYSQL_PORT}/etl_main_db"
-        main_engine = create_engine(main_db_url)
-
-        # Read data from TEMP DB
-        query = f"SELECT * FROM `{table_name}`"
-        df = pd.read_sql(query, temp_engine)
-
-        # Re-validate business rules (extend as needed)
-        if df.empty:
-            webhook.status = 'failed'
-            webhook.validation_errors = {"error": "No data found in TEMP DB"}
-            webhook.save()
-            return {"status": "error", "message": "No data found in TEMP DB"}
-
-        # Insert into MAIN DB with transaction
-        with main_engine.begin() as conn:
-            df.to_sql(table_name, con=conn, if_exists="replace", index=False)
-
-        # Update webhook status
-        webhook.status = 'stored_in_main_db'
-        webhook.save()
-
-        # Update UploadedFile
-        uploaded_file.status = 'SUCCESS'
-        uploaded_file.promoted_at = timezone.now()
-        uploaded_file.validation_result = 'passed'
-        uploaded_file.save()
-
-        return {
-            "status": "success",
-            "message": f"Data promoted to MAIN database table '{table_name}'",
-            "rows": len(df)
-        }
-
-    except Exception as e:
-        try:
-            webhook.status = 'promotion_failed'
-            webhook.validation_errors = {"error": str(e)}
-            webhook.save()
-        except:
-            pass
-        return {"status": "error", "message": str(e)}
