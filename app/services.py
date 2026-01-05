@@ -100,9 +100,8 @@ class FileService:
     @staticmethod
     def trigger_processing(user, file_id):
         """
-        Trigger background processing for stored file details.
-        Takes file details from store-file-details endpoint
-        and passes to Celery for background processing.
+        Prepare for background processing for stored file details.
+        Returns structured data - actual Celery triggering is handled by views.
         """
         if not validate_permissions(user, "upload"):
             raise PermissionError("Access denied by ABAC policy.")
@@ -120,21 +119,16 @@ class FileService:
             file_details.status = 'processing'
             file_details.save()
 
-            # For file uploads, trigger process_temp_db_task
-            from app.tasks import process_temp_db_task
-            task = process_temp_db_task.delay(file_id)
-
             return {
-                "message": "Background processing started",
+                "message": "File prepared for processing",
                 "file_id": file_id,
-                "task_id": task.id,
-                "status": "PROCESSING_STARTED"
+                "status": "PROCESSING_PREPARED"
             }
 
         except FileDetails.DoesNotExist:
             raise Exception("File details not found")
         except Exception as e:
-            raise Exception(f"Failed to trigger processing: {str(e)}")
+            raise Exception(f"Failed to prepare processing: {str(e)}")
 
     @staticmethod
     def process_multi_file_upload(user, files):
@@ -206,14 +200,14 @@ class FileService:
                     temp_path=temp_file_path
                 )
 
-                # Trigger background processing
+                # Prepare for background processing
                 processing_result = FileService.trigger_processing(
                     user=user,
                     file_id=file_id
                 )
 
                 file_result["file_id"] = file_id
-                file_result["task_id"] = processing_result.get("task_id")
+                # task_id will be set by the view layer
                 successful_uploads += 1
 
             except Exception as e:
@@ -384,14 +378,14 @@ class FileService:
                             temp_path=extracted_temp_path
                         )
 
-                        #  Trigger background processing
+                        #  Prepare for background processing
                         processing_result = FileService.trigger_processing(
                             user=user,
                             file_id=file_id
                         )
 
                         file_result["file_id"] = file_id
-                        file_result["task_id"] = processing_result.get("task_id")
+                        # task_id will be set by the view layer
                         successful_uploads += 1
 
                     except Exception as e:

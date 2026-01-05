@@ -320,6 +320,18 @@ class FileUploadAPIView(generics.GenericAPIView):
                 zip_file=django_file
             )
 
+            # For successful files, trigger processing via ProcessWebhookAPIView
+            for file_result in result["files"]:
+                if file_result.get("file_id") and file_result.get("status") == "accepted":
+                    try:
+                        # Call ProcessWebhookAPIView.trigger_processing to start Celery task
+                        task, processing_data = ProcessWebhookAPIView.trigger_processing(file_result["file_id"])
+                        file_result["task_id"] = processing_data.get("task_id")
+                        file_result["status"] = "processing_started"
+                    except Exception as e:
+                        file_result["status"] = "processing_failed"
+                        file_result["error"] = f"Failed to start processing: {str(e)}"
+
             if result["overall_status"] == "all_success":
                 status_code = status.HTTP_202_ACCEPTED
             elif result["overall_status"] == "partial_success":
@@ -800,19 +812,10 @@ class StartProcessingWebhookAPIView(APIView):
                     status=status.HTTP_403_FORBIDDEN,
                 )
 
-            # Trigger Celery Task #1: process_temp_db_task
-            from app.tasks import process_temp_db_task
-            task = process_temp_db_task.delay(file_id)
+            # Call ProcessWebhookAPIView.trigger_processing to trigger Celery task
+            task, data = ProcessWebhookAPIView.trigger_processing(file_id)
 
-            return Response(
-                {
-                    "message": "TEMP DB processing started",
-                    "file_id": file_id,
-                    "task_id": task.id,
-                    "status": "PROCESSING_TEMP"
-                },
-                status=status.HTTP_202_ACCEPTED,
-            )
+            return Response(data, status=status.HTTP_202_ACCEPTED)
 
         except WebhookLog.DoesNotExist:
             return Response(
@@ -1081,23 +1084,10 @@ class TriggerProcessingWebhookAPIView(APIView):
                     status=status.HTTP_403_FORBIDDEN,
                 )
 
-            # Update file details status to processing
-            file_details.status = 'processing'
-            file_details.save()
+            # Call ProcessWebhookAPIView.trigger_processing to trigger Celery task
+            task, data = ProcessWebhookAPIView.trigger_processing(file_id)
 
-            # For file uploads, trigger process_temp_db_task
-            from app.tasks import process_temp_db_task
-            task = process_temp_db_task.delay(file_id)
-
-            return Response(
-                {
-                    "message": "Background processing started",
-                    "file_id": file_id,
-                    "task_id": task.id,
-                    "status": "PROCESSING_STARTED"
-                },
-                status=status.HTTP_202_ACCEPTED,
-            )
+            return Response(data, status=status.HTTP_202_ACCEPTED)
 
         except FileDetails.DoesNotExist:
             return Response(
@@ -1449,6 +1439,61 @@ class ConfirmUploadAPIView(APIView):
         except WebhookLog.DoesNotExist:
             return Response(
                 {"error": "File not found or not ready for confirmation"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        except Exception as e:
+            return Response(
+                {"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+
+class ProcessWebhookAPIView(APIView):
+    """
+    POST /api/webhook/process/
+
+    Automated webhook that triggers TEMP DB processing for uploaded file.
+    Accepts file_id and validates status is pending, updates to processing, and starts Celery task.
+    No authentication required - fully automated process.
+    """
+
+    permission_classes = [AllowAny]  # No authentication required for automation
+
+    @staticmethod
+    def trigger_processing(file_id):
+        """
+        Static method to trigger TEMP DB processing for uploaded file.
+        Delegates to processors.trigger_processing.
+        """
+        from .processors import trigger_processing
+        return trigger_processing(file_id)
+
+    @swagger_auto_schema(
+        operation_description="Automated webhook to trigger TEMP DB processing for uploaded file",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            required=["file_id"],
+            properties={
+                "file_id": openapi.Schema(
+                    type=openapi.TYPE_STRING,
+                    description="File ID from upload response"
+                ),
+            },
+        ),
+    )
+    def post(self, request):
+        file_id = request.data.get("file_id")
+        if not file_id:
+            return Response(
+                {"error": "file_id is required"}, status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            task, data = self.trigger_processing(file_id)
+            return Response(data, status=status.HTTP_202_ACCEPTED)
+
+        except WebhookLog.DoesNotExist:
+            return Response(
+                {"error": "File not found or not in pending status"},
                 status=status.HTTP_404_NOT_FOUND,
             )
         except Exception as e:
